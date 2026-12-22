@@ -21,6 +21,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
 import kotlin.math.sin
+import kotlin.math.sqrt
 
 /**
  * Hardware Controller for Nothing Phone (3a / 2a Plus) Glyph LEDs.
@@ -67,6 +68,7 @@ object NothingGlyphController {
     private var currentSettings: Settings? = null
     private var isCurrentlyListening = false
     private var isKeyboardVisible = false
+    @Volatile private var smoothedVoiceLevel = 0f
 
     private val serviceConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
@@ -139,26 +141,71 @@ object NothingGlyphController {
     data class BrightnessProfile(
         val max: Int,
         val default: Int,
+        val activeBase: Int,
         val dim: Int,
+    )
+
+    data class VoiceResponse(
+        val smoothedLevel: Float,
+        val brightness: Int,
+        val litArcCount: Int,
     )
 
     fun profileFor(level: String?): BrightnessProfile =
         when (Prefs.normalizeGlyphBrightness(level)) {
-            Prefs.GLYPH_BRIGHTNESS_MIN -> BrightnessProfile(max = 600, default = 350, dim = 120)
-            Prefs.GLYPH_BRIGHTNESS_MED -> BrightnessProfile(max = 1800, default = 1100, dim = 320)
-            else -> BrightnessProfile(max = 4095, default = 3200, dim = 800)
+            Prefs.GLYPH_BRIGHTNESS_MIN -> BrightnessProfile(
+                max = 600,
+                default = 500,
+                activeBase = 320,
+                dim = 100,
+            )
+            Prefs.GLYPH_BRIGHTNESS_MED -> BrightnessProfile(
+                max = 1800,
+                default = 1500,
+                activeBase = 1100,
+                dim = 320,
+            )
+            else -> BrightnessProfile(
+                max = 4095,
+                default = 3600,
+                activeBase = 2600,
+                dim = 800,
+            )
         }
 
-    private fun currentBrightnessLevel(): String =
-        currentSettings?.glyphBrightness
-            ?: appContext?.let { Prefs.get(it).now.glyphBrightness }
+    fun computeVoiceResponse(
+        rawLevel: Float,
+        prevSmoothed: Float,
+        profile: BrightnessProfile,
+    ): VoiceResponse {
+        val clamped = rawLevel.coerceIn(0f, 1f)
+        // Phone mic speech peaks around 0.05..0.25 of normalized 0.35 range; boost perceptually
+        // so normal speech clearly drives brightness up to the selected profile's maximum.
+        val boosted = if (clamped < 0.015f) 0f else sqrt((clamped * 2.4f).coerceIn(0f, 1f))
+        val smoothed = if (boosted >= prevSmoothed) {
+            boosted
+        } else {
+            (prevSmoothed * 0.78f + boosted * 0.22f)
+        }.coerceIn(0f, 1f)
+        val brightness = (profile.activeBase + smoothed * (profile.max - profile.activeBase)).roundToInt()
+        val litCount = (2 + smoothed * (C_PROGRESS_COUNT - 2)).roundToInt().coerceIn(0, C_PROGRESS_COUNT)
+        return VoiceResponse(smoothedLevel = smoothed, brightness = brightness, litArcCount = litCount)
+    }
+
+    private fun currentProfile(): BrightnessProfile {
+        val level = appContext?.let { runCatching { Prefs.get(it).now.glyphBrightness }.getOrNull() }
+            ?: currentSettings?.glyphBrightness
             ?: Prefs.GLYPH_BRIGHTNESS_MAX
+        return profileFor(level)
+    }
 
-    fun maxBrightness(): Int = profileFor(currentBrightnessLevel()).max
+    fun maxBrightness(): Int = currentProfile().max
 
-    fun defaultBrightness(): Int = profileFor(currentBrightnessLevel()).default
+    fun defaultBrightness(): Int = currentProfile().default
 
-    fun dimBrightness(): Int = profileFor(currentBrightnessLevel()).dim
+    fun activeBaseBrightness(): Int = currentProfile().activeBase
+
+    fun dimBrightness(): Int = currentProfile().dim
 
     /**
      * Dedicated Intensity Test: Lights up rear Glyph LEDs at the exact
@@ -176,7 +223,9 @@ object NothingGlyphController {
                 }
                 delay(50)
 
-                val chosenLevel = level ?: currentBrightnessLevel()
+                val chosenLevel = level ?: appContext?.let { runCatching { Prefs.get(it).now.glyphBrightness }.getOrNull() }
+                    ?: currentSettings?.glyphBrightness
+                    ?: Prefs.GLYPH_BRIGHTNESS_MAX
                 val brightness = profileFor(chosenLevel).max
 
                 // Light up all channels (C-Arc, Zone A, Zone B) at the exact intensity
@@ -249,14 +298,20 @@ object NothingGlyphController {
         isCurrentlyListening = listening
 
         if (listening) {
+            smoothedVoiceLevel = 0f
             startSafetyTimeout()
             stopThinkingBreathing()
-            if (s.glyphListening) {
+            if (s.glyphListening || s.glyphVoiceReaction) {
                 ensureSessionReady()
+                val profile = currentProfile()
+                val base = if (s.glyphVoiceReaction) profile.activeBase else profile.default
                 synchronized(frameBuffer) {
                     frameBuffer.fill(0)
-                    val b = if (s.glyphVoiceReaction) dimBrightness() else defaultBrightness()
-                    for (i in A_START until A_END) frameBuffer[i] = b
+                    for (i in A_START until A_END) frameBuffer[i] = base
+                    if (s.glyphVoiceReaction) {
+                        frameBuffer[0] = base
+                        frameBuffer[1] = base
+                    }
                     flushBuffer()
                 }
             }
@@ -287,22 +342,19 @@ object NothingGlyphController {
 
         ensureSessionReady()
 
-        // Base resting glow plus dynamic audio boost
-        val clampedLevel = level.coerceIn(0f, 1f)
-        val maxB = maxBrightness()
-        val dimB = dimBrightness()
-        val voiceBrightness = (dimB + clampedLevel * (maxB - dimB)).toInt()
+        val profile = currentProfile()
+        val response = computeVoiceResponse(level, smoothedVoiceLevel, profile)
+        smoothedVoiceLevel = response.smoothedLevel
 
         synchronized(frameBuffer) {
-            // Zone A (Top curved group) pulses with voice amplitude
+            // Zone A (Top curved group) pulses brightly within the selected intensity tier
             for (i in A_START until A_END) {
-                frameBuffer[i] = voiceBrightness
+                frameBuffer[i] = response.brightness
             }
 
             // C-Arc LEDs (0..19) expand like a speech meter / talking orb
-            val litCount = (clampedLevel * C_PROGRESS_COUNT).roundToInt().coerceIn(0, C_PROGRESS_COUNT)
             for (i in 0 until C_PROGRESS_COUNT) {
-                frameBuffer[i] = if (i < litCount) voiceBrightness else 0
+                frameBuffer[i] = if (i < response.litArcCount) response.brightness else 0
             }
 
             flushBuffer()
@@ -368,9 +420,8 @@ object NothingGlyphController {
             while (isActive) {
                 val rad = Math.toRadians((step * 6).toDouble())
                 val factor = ((sin(rad) + 1.0) / 2.0).toFloat()
-                val defB = defaultBrightness()
-                val dimB = dimBrightness()
-                val brightness = (dimB + factor * (defB - dimB)).toInt()
+                val profile = currentProfile()
+                val brightness = (profile.activeBase + factor * (profile.max - profile.activeBase)).toInt()
 
                 synchronized(frameBuffer) {
                     for (i in A_START until A_END) {
