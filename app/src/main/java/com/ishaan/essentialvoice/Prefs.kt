@@ -361,7 +361,7 @@ class Prefs private constructor(context: Context) {
         glyphThinking = sp.getBoolean(K_GLYPH_THINKING, false),
         glyphSuccessFlash = sp.getBoolean(K_GLYPH_SUCCESS_FLASH, false),
         glyphKeyboardOpen = sp.getBoolean(K_GLYPH_KEYBOARD_OPEN, false),
-        glyphBrightness = sp.getString(K_GLYPH_BRIGHTNESS, GLYPH_BRIGHTNESS_MAX) ?: GLYPH_BRIGHTNESS_MAX,
+        glyphBrightness = normalizeGlyphBrightness(sp.getString(K_GLYPH_BRIGHTNESS, GLYPH_BRIGHTNESS_MAX)),
         notionToken = sp.getString(K_NOTION_TOKEN, DEFAULT_NOTION_TOKEN) ?: DEFAULT_NOTION_TOKEN,
         notionPageId = sp.getString(K_NOTION_PAGE_ID, DEFAULT_NOTION_PAGE_ID) ?: DEFAULT_NOTION_PAGE_ID,
         triggerKeyboardOnly = sp.getBoolean(K_TRIGGER_KEYBOARD_ONLY, false),
@@ -566,7 +566,8 @@ class Prefs private constructor(context: Context) {
     fun setGlyphThinking(v: Boolean) = sp.edit().putBoolean(K_GLYPH_THINKING, v).apply()
     fun setGlyphSuccessFlash(v: Boolean) = sp.edit().putBoolean(K_GLYPH_SUCCESS_FLASH, v).apply()
     fun setGlyphKeyboardOpen(v: Boolean) = sp.edit().putBoolean(K_GLYPH_KEYBOARD_OPEN, v).apply()
-    fun setGlyphBrightness(v: String) = sp.edit().putString(K_GLYPH_BRIGHTNESS, v).apply()
+    fun setGlyphBrightness(v: String) =
+        sp.edit().putString(K_GLYPH_BRIGHTNESS, normalizeGlyphBrightness(v)).apply()
     fun setNotionToken(v: String) = sp.edit().putString(K_NOTION_TOKEN, v.trim()).apply()
     fun setNotionPageId(v: String) = sp.edit().putString(K_NOTION_PAGE_ID, v.trim()).apply()
     fun setTriggerKeyboardOnly(v: Boolean) = sp.edit().putBoolean(K_TRIGGER_KEYBOARD_ONLY, v).apply()
@@ -800,6 +801,19 @@ class Prefs private constructor(context: Context) {
         const val GLYPH_BRIGHTNESS_MIN = "min"
         const val GLYPH_BRIGHTNESS_MED = "med"
         const val GLYPH_BRIGHTNESS_MAX = "max"
+
+        fun normalizeGlyphBrightness(v: String?): String = when (v?.trim()?.lowercase()) {
+            GLYPH_BRIGHTNESS_MIN, "low" -> GLYPH_BRIGHTNESS_MIN
+            GLYPH_BRIGHTNESS_MED, "medium" -> GLYPH_BRIGHTNESS_MED
+            GLYPH_BRIGHTNESS_MAX, "high" -> GLYPH_BRIGHTNESS_MAX
+            else -> GLYPH_BRIGHTNESS_MAX
+        }
+
+        fun glyphBrightnessLabel(v: String?): String = when (normalizeGlyphBrightness(v)) {
+            GLYPH_BRIGHTNESS_MIN -> "Low"
+            GLYPH_BRIGHTNESS_MED -> "Medium"
+            else -> "High"
+        }
 
         const val DEFAULT_NOTION_TOKEN = ""
         const val DEFAULT_NOTION_PAGE_ID = ""

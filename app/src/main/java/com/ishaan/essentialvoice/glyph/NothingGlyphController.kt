@@ -13,10 +13,12 @@ import com.nothing.thirdparty.IGlyphService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
 import kotlin.math.sin
 
@@ -60,6 +62,7 @@ object NothingGlyphController {
     private var breathingJob: Job? = null
     private var timeoutJob: Job? = null
     private var testJob: Job? = null
+    @Volatile private var activeTestId = 0L
 
     private var currentSettings: Settings? = null
     private var isCurrentlyListening = false
@@ -78,7 +81,12 @@ object NothingGlyphController {
                 glyphService?.openSession()
                 isSessionOpen = true
 
-                turnOffAll()
+                if (testJob?.isActive != true && !isCurrentlyListening && breathingJob?.isActive != true) {
+                    synchronized(frameBuffer) {
+                        frameBuffer.fill(0)
+                        flushBufferDirect()
+                    }
+                }
             } catch (e: Exception) {
                 Log.e(TAG, "Error initializing Glyph session", e)
             }
@@ -128,35 +136,29 @@ object NothingGlyphController {
         }
     }
 
-    fun maxBrightness(): Int {
-        val s = currentSettings ?: appContext?.let { Prefs.get(it).now }
-        return when (s?.glyphBrightness) {
-            Prefs.GLYPH_BRIGHTNESS_MIN -> 450
-            Prefs.GLYPH_BRIGHTNESS_MED -> 1600
-            Prefs.GLYPH_BRIGHTNESS_MAX -> 4095
-            else -> 4095
-        }
-    }
+    data class BrightnessProfile(
+        val max: Int,
+        val default: Int,
+        val dim: Int,
+    )
 
-    fun defaultBrightness(): Int {
-        val s = currentSettings ?: appContext?.let { Prefs.get(it).now }
-        return when (s?.glyphBrightness) {
-            Prefs.GLYPH_BRIGHTNESS_MIN -> 250
-            Prefs.GLYPH_BRIGHTNESS_MED -> 1000
-            Prefs.GLYPH_BRIGHTNESS_MAX -> 3200
-            else -> 3200
+    fun profileFor(level: String?): BrightnessProfile =
+        when (Prefs.normalizeGlyphBrightness(level)) {
+            Prefs.GLYPH_BRIGHTNESS_MIN -> BrightnessProfile(max = 600, default = 350, dim = 120)
+            Prefs.GLYPH_BRIGHTNESS_MED -> BrightnessProfile(max = 1800, default = 1100, dim = 320)
+            else -> BrightnessProfile(max = 4095, default = 3200, dim = 800)
         }
-    }
 
-    fun dimBrightness(): Int {
-        val s = currentSettings ?: appContext?.let { Prefs.get(it).now }
-        return when (s?.glyphBrightness) {
-            Prefs.GLYPH_BRIGHTNESS_MIN -> 70
-            Prefs.GLYPH_BRIGHTNESS_MED -> 250
-            Prefs.GLYPH_BRIGHTNESS_MAX -> 800
-            else -> 800
-        }
-    }
+    private fun currentBrightnessLevel(): String =
+        currentSettings?.glyphBrightness
+            ?: appContext?.let { Prefs.get(it).now.glyphBrightness }
+            ?: Prefs.GLYPH_BRIGHTNESS_MAX
+
+    fun maxBrightness(): Int = profileFor(currentBrightnessLevel()).max
+
+    fun defaultBrightness(): Int = profileFor(currentBrightnessLevel()).default
+
+    fun dimBrightness(): Int = profileFor(currentBrightnessLevel()).dim
 
     /**
      * Dedicated Intensity Test: Lights up rear Glyph LEDs at the exact
@@ -164,34 +166,41 @@ object NothingGlyphController {
      */
     fun testIntensity(level: String? = null, onComplete: () -> Unit = {}) {
         testJob?.cancel()
+        val myTestId = ++activeTestId
         testJob = scope.launch {
-            ensureSessionReady()
-            frameBuffer.fill(0)
-            flushBuffer()
-            delay(50)
+            try {
+                ensureSessionReadyAsync()
+                synchronized(frameBuffer) {
+                    frameBuffer.fill(0)
+                    flushBuffer()
+                }
+                delay(50)
 
-            val chosenLevel = level ?: currentSettings?.glyphBrightness
-                ?: appContext?.let { Prefs.get(it).now.glyphBrightness }
-                ?: Prefs.GLYPH_BRIGHTNESS_MAX
+                val chosenLevel = level ?: currentBrightnessLevel()
+                val brightness = profileFor(chosenLevel).max
 
-            val brightness = when (chosenLevel) {
-                Prefs.GLYPH_BRIGHTNESS_MIN -> 450
-                Prefs.GLYPH_BRIGHTNESS_MED -> 1600
-                Prefs.GLYPH_BRIGHTNESS_MAX -> 4095
-                else -> 4095
+                // Light up all channels (C-Arc, Zone A, Zone B) at the exact intensity
+                synchronized(frameBuffer) {
+                    for (i in 0 until TOTAL_CHANNELS) {
+                        frameBuffer[i] = brightness
+                    }
+                    flushBuffer()
+                }
+
+                // Keep it lit for 2.5 seconds so user can flip the phone and inspect
+                delay(2500)
+
+                synchronized(frameBuffer) {
+                    frameBuffer.fill(0)
+                    flushBufferDirect()
+                }
+            } finally {
+                withContext(NonCancellable + Dispatchers.Main.immediate) {
+                    if (activeTestId == myTestId) {
+                        onComplete()
+                    }
+                }
             }
-
-            // Light up all channels (C-Arc, Zone A, Zone B) at the exact intensity
-            for (i in 0 until TOTAL_CHANNELS) {
-                frameBuffer[i] = brightness
-            }
-            flushBuffer()
-
-            // Keep it lit for 2.5 seconds so user can flip the phone and inspect
-            delay(2500)
-
-            turnOffAll()
-            onComplete()
         }
     }
 
@@ -242,10 +251,14 @@ object NothingGlyphController {
         if (listening) {
             startSafetyTimeout()
             stopThinkingBreathing()
-            if (s.glyphListening && !s.glyphVoiceReaction) {
-                // Steady glow while listening if voice reaction is off
-                for (i in A_START until A_END) frameBuffer[i] = defaultBrightness()
-                flushBuffer()
+            if (s.glyphListening) {
+                ensureSessionReady()
+                synchronized(frameBuffer) {
+                    frameBuffer.fill(0)
+                    val b = if (s.glyphVoiceReaction) dimBrightness() else defaultBrightness()
+                    for (i in A_START until A_END) frameBuffer[i] = b
+                    flushBuffer()
+                }
             }
         } else if (busy) {
             // Transcribing / thinking phase
@@ -307,11 +320,15 @@ object NothingGlyphController {
             ensureSessionReady()
             for (repeat in 0 until 2) {
                 val maxB = maxBrightness()
-                for (i in A_START until A_END) frameBuffer[i] = maxB
-                flushBuffer()
+                synchronized(frameBuffer) {
+                    for (i in A_START until A_END) frameBuffer[i] = maxB
+                    flushBuffer()
+                }
                 delay(100)
-                for (i in A_START until A_END) frameBuffer[i] = 0
-                flushBuffer()
+                synchronized(frameBuffer) {
+                    for (i in A_START until A_END) frameBuffer[i] = 0
+                    flushBuffer()
+                }
                 delay(70)
             }
             if (isKeyboardVisible && s.glyphKeyboardOpen) {
@@ -334,8 +351,10 @@ object NothingGlyphController {
     private fun setKeyboardIndicator(on: Boolean) {
         ensureSessionReady()
         // Subtle indicator on Zone B center LED (channel 33)
-        frameBuffer[33] = if (on) dimBrightness() else 0
-        flushBuffer()
+        synchronized(frameBuffer) {
+            frameBuffer[33] = if (on) dimBrightness() else 0
+            flushBuffer()
+        }
     }
 
     /**
@@ -375,38 +394,57 @@ object NothingGlyphController {
      */
     fun runTestSweep(onComplete: () -> Unit = {}) {
         testJob?.cancel()
+        val myTestId = ++activeTestId
         testJob = scope.launch {
-            ensureSessionReady()
-            frameBuffer.fill(0)
-            flushBuffer()
-            delay(80)
+            try {
+                ensureSessionReadyAsync()
+                synchronized(frameBuffer) {
+                    frameBuffer.fill(0)
+                    flushBuffer()
+                }
+                delay(80)
 
-            val defB = defaultBrightness()
-            val maxB = maxBrightness()
+                val defB = defaultBrightness()
+                val maxB = maxBrightness()
 
-            // Step 1: Sweep Small Arc (Zone B: 31..35)
-            for (i in B_START until B_END) {
-                frameBuffer[i] = defB
-                flushBuffer()
-                delay(50)
+                // Step 1: Sweep Small Arc (Zone B: 31..35)
+                for (i in B_START until B_END) {
+                    synchronized(frameBuffer) {
+                        frameBuffer[i] = defB
+                        flushBuffer()
+                    }
+                    delay(50)
+                }
+                delay(100)
+
+                // Step 2: Sweep C-Arc (0 to 19)
+                for (i in 0 until C_PROGRESS_COUNT) {
+                    synchronized(frameBuffer) {
+                        frameBuffer[i] = defB
+                        flushBuffer()
+                    }
+                    delay(30)
+                }
+                delay(100)
+
+                // Step 3: Strobe Zone A (20..30)
+                synchronized(frameBuffer) {
+                    for (i in A_START until A_END) frameBuffer[i] = maxB
+                    flushBuffer()
+                }
+                delay(300)
+
+                synchronized(frameBuffer) {
+                    frameBuffer.fill(0)
+                    flushBufferDirect()
+                }
+            } finally {
+                withContext(NonCancellable + Dispatchers.Main.immediate) {
+                    if (activeTestId == myTestId) {
+                        onComplete()
+                    }
+                }
             }
-            delay(100)
-
-            // Step 2: Sweep C-Arc (0 to 19)
-            for (i in 0 until C_PROGRESS_COUNT) {
-                frameBuffer[i] = defB
-                flushBuffer()
-                delay(30)
-            }
-            delay(100)
-
-            // Step 3: Strobe Zone A (20..30)
-            for (i in A_START until A_END) frameBuffer[i] = maxB
-            flushBuffer()
-            delay(300)
-
-            turnOffAll()
-            onComplete()
         }
     }
 
@@ -428,6 +466,15 @@ object NothingGlyphController {
         timeoutJob = scope.launch {
             delay(MAX_GLYPH_DURATION_MS)
             turnOffAll()
+        }
+    }
+
+    private suspend fun ensureSessionReadyAsync(timeoutMs: Long = 800L) {
+        ensureSessionReady()
+        val start = System.currentTimeMillis()
+        while ((!isSessionOpen || glyphService == null) && System.currentTimeMillis() - start < timeoutMs) {
+            delay(40)
+            ensureSessionReady()
         }
     }
 

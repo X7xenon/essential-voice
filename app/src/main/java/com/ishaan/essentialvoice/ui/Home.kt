@@ -512,11 +512,12 @@ private fun Launcher(
         CardGap()
 
         if (Features.GLYPH) {
+            val intensityLabel = Prefs.glyphBrightnessLabel(p.settings.glyphBrightness)
             HeroCard(
                 index = ++slot,
                 title = "Glyph lights",
                 body = if (p.settings.glyphEnabled) {
-                    "Live voice reaction, listening indicator and rear lights."
+                    "Intensity: $intensityLabel · Live voice reaction and rear lights."
                 } else {
                     "Rear LEDs for voice levels, listening and Nothing OS integration."
                 },
@@ -524,7 +525,7 @@ private fun Launcher(
                 intro = intro,
                 likeKey = Page.Glyph.name,
                 onClick = { onOpen(Page.Glyph) },
-            ) { GlyphArt() }
+            ) { GlyphArt(intensity = p.settings.glyphBrightness, enabled = p.settings.glyphEnabled) }
             CardGap()
         }
 
@@ -590,13 +591,13 @@ private fun CardGap() = Spacer(Modifier.height(12.dp))
  * carrying the page's identity, since there is no title bar to do it.
  */
 @Composable
-private fun PageArt(page: Page) {
+private fun PageArt(page: Page, p: Panels) {
     when (page) {
         Page.SetUp -> VoiceMark()
         Page.Earbuds -> EarbudsArt()
         Page.Volume -> VolumeArt()
         Page.Island -> IslandArt()
-        Page.Glyph -> GlyphArt()
+        Page.Glyph -> GlyphArt(intensity = p.settings.glyphBrightness, enabled = p.settings.glyphEnabled)
         Page.Game -> ArtTile(EV.Cta, caption = "Game", ink = EV.OnCta) {
             Image(
                 painter = painterResource(R.drawable.ic_game),
@@ -610,7 +611,7 @@ private fun PageArt(page: Page) {
 
 @Composable
 private fun Detail(page: Page, p: Panels, onBack: () -> Unit) {
-    DetailPage(onBack = onBack, art = { PageArt(page) }) {
+    DetailPage(onBack = onBack, art = { PageArt(page, p) }) {
         when (page) {
             Page.SetUp -> SetUpSection(p)
             Page.Game -> GameSection(p)
@@ -1086,7 +1087,12 @@ private fun IslandSection(p: Panels) {
  * Renders the top curved group (Zone A), C-Arc meter, and bottom status dash.
  */
 @Composable
-private fun GlyphArt(modifier: Modifier = Modifier, size: Dp = EV.ArtTile) {
+private fun GlyphArt(
+    modifier: Modifier = Modifier,
+    size: Dp = EV.ArtTile,
+    intensity: String = Prefs.GLYPH_BRIGHTNESS_MAX,
+    enabled: Boolean = true,
+) {
     val phase by rememberInfiniteTransition(label = "glyphPulse").animateFloat(
         initialValue = 0f,
         targetValue = (2.0 * Math.PI).toFloat(),
@@ -1098,6 +1104,15 @@ private fun GlyphArt(modifier: Modifier = Modifier, size: Dp = EV.ArtTile) {
     )
     val glow = ((sin(phase.toDouble()) + 1.0) / 2.0).toFloat()
     val arcSweep = 140f + 70f * glow
+    val intensityScale = if (!enabled) {
+        0.25f
+    } else {
+        when (Prefs.normalizeGlyphBrightness(intensity)) {
+            Prefs.GLYPH_BRIGHTNESS_MIN -> 0.42f
+            Prefs.GLYPH_BRIGHTNESS_MED -> 0.72f
+            else -> 1f
+        }
+    }
 
     ArtTile(
         fill = EV.SurfaceSunk,
@@ -1136,7 +1151,7 @@ private fun GlyphArt(modifier: Modifier = Modifier, size: Dp = EV.ArtTile) {
 
             // Active animated glowing C-Arc (voice orb meter)
             drawArc(
-                color = Color.White.copy(alpha = 0.75f + 0.25f * glow),
+                color = Color.White.copy(alpha = (0.75f + 0.25f * glow) * intensityScale),
                 startAngle = 135f,
                 sweepAngle = arcSweep,
                 useCenter = false,
@@ -1150,7 +1165,7 @@ private fun GlyphArt(modifier: Modifier = Modifier, size: Dp = EV.ArtTile) {
 
             // Top Zone A (curved voice group)
             drawArc(
-                color = Color.White.copy(alpha = 0.4f + 0.6f * glow),
+                color = Color.White.copy(alpha = (0.4f + 0.6f * glow) * intensityScale),
                 startAngle = 225f,
                 sweepAngle = 90f,
                 useCenter = false,
@@ -1164,7 +1179,7 @@ private fun GlyphArt(modifier: Modifier = Modifier, size: Dp = EV.ArtTile) {
 
             // Zone B bottom status dash
             drawLine(
-                color = Color.White.copy(alpha = 0.5f + 0.4f * glow),
+                color = Color.White.copy(alpha = (0.5f + 0.4f * glow) * intensityScale),
                 start = Offset(w * 0.42f, h * 0.72f),
                 end = Offset(w * 0.58f, h * 0.72f),
                 strokeWidth = strokeW,
@@ -1173,7 +1188,7 @@ private fun GlyphArt(modifier: Modifier = Modifier, size: Dp = EV.ArtTile) {
 
             // Center glowing dot (Orb core)
             drawCircle(
-                color = Color.White.copy(alpha = 0.9f),
+                color = Color.White.copy(alpha = (0.9f * intensityScale).coerceIn(0.2f, 1f)),
                 radius = (3f + 1.5f * glow).dp.toPx(),
                 center = Offset(w / 2f, h / 2f),
             )
@@ -1209,18 +1224,20 @@ private fun GlyphSection(p: Panels) {
                 Hairline()
                 Column(Modifier.padding(18.dp)) {
                     var testingIntensity by remember { mutableStateOf(false) }
+                    val normalizedIntensity = Prefs.normalizeGlyphBrightness(settings.glyphBrightness)
+                    val intensityLabel = Prefs.glyphBrightnessLabel(normalizedIntensity)
 
                     EvText("Intensity", type.body)
                     Spacer(Modifier.height(4.dp))
-                    EvText("Brightness level of the rear Glyph LEDs.", type.sub)
+                    EvText("Adjust rear Glyph LED brightness: Low, Medium, or High.", type.sub)
                     Spacer(Modifier.height(12.dp))
                     EvSegmented(
                         options = listOf(
-                            Prefs.GLYPH_BRIGHTNESS_MIN to "Minimum",
+                            Prefs.GLYPH_BRIGHTNESS_MIN to "Low",
                             Prefs.GLYPH_BRIGHTNESS_MED to "Medium",
-                            Prefs.GLYPH_BRIGHTNESS_MAX to "Maximum",
+                            Prefs.GLYPH_BRIGHTNESS_MAX to "High",
                         ),
-                        selectedId = settings.glyphBrightness,
+                        selectedId = normalizedIntensity,
                     ) { level ->
                         prefs.setGlyphBrightness(level)
                         NothingGlyphController.apply(settings.copy(glyphBrightness = level))
@@ -1231,14 +1248,14 @@ private fun GlyphSection(p: Panels) {
                     }
                     Spacer(Modifier.height(12.dp))
                     EvButton(
-                        label = if (testingIntensity) "Testing intensity (${settings.glyphBrightness.uppercase()})..." else "Test intensity (${settings.glyphBrightness.uppercase()})",
+                        label = if (testingIntensity) "Testing intensity ($intensityLabel)..." else "Test intensity ($intensityLabel)",
                         modifier = Modifier.fillMaxWidth(),
                         kind = EvButtonKind.Primary,
                         enabled = !testingIntensity,
                     ) {
                         testingIntensity = true
                         NothingGlyphController.apply(settings)
-                        NothingGlyphController.testIntensity(settings.glyphBrightness) {
+                        NothingGlyphController.testIntensity(normalizedIntensity) {
                             testingIntensity = false
                         }
                     }
